@@ -1,0 +1,55 @@
+name: desk_app
+description: my-toDesk 桌面端 Flutter 壳（被控端：屏幕采集 + WebRTC + 键鼠注入）
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.12.2
+  flutter: ">=3.19.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+
+  # 状态管理
+  provider: ^6.1.2
+
+  # 网络请求（对接 server /d-app/ 接口）
+  dio: ^5.4.0
+
+  # WebSocket 信令通道
+  web_socket_channel: ^3.0.1
+
+  # WebRTC：P2P 连接 + 屏幕流推送（getDisplayMedia）
+  # GitHub: flutter-webrtc/flutter-webrtc  8.7k★
+  flutter_webrtc: ^0.14.1
+
+  # WebView 预留（后续频繁更新的业务界面可切换至 H5）
+  webview_flutter: ^4.10.0
+
+  # 持久化存储（记录权限申请历史）
+  # pub.dev: shared_preferences  官方出品
+  shared_preferences: ^2.3.2
+
+  # SHA256 设备指纹哈希
+  crypto: ^3.0.3
+
+  # UUID 生成（本地黑名单 ID）
+  uuid: ^4.4.0
+
+  # 日志 SDK
+  logger:
+    path: ../packages/logger
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  integration_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/build_version.txt

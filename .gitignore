@@ -1,0 +1,33 @@
+CLAUDE.local.md
+.claude/*
+.agent
+.codex
+skills-lock.json
+
+# 敏感文件
+.env
+**/.env
+
+# 依赖包
+node_modules/
+
+# Flutter 构建产物与缓存
+build/
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+
+# Go 编译产物
+server/main
+server/todesk-server
+
+# 系统文件
+.DS_Store
+*.swp
+*.swo
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.iml
