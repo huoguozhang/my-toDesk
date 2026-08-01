@@ -33,6 +33,11 @@ class ControlEvent {
   final double? delta;
   final String? text;
   final int? button;
+  final String? keyCode;
+  final bool shift;
+  final bool ctrl;
+  final bool alt;
+  final bool meta;
 
   const ControlEvent({
     required this.type,
@@ -41,17 +46,62 @@ class ControlEvent {
     this.delta,
     this.text,
     this.button,
+    this.keyCode,
+    this.shift = false,
+    this.ctrl = false,
+    this.alt = false,
+    this.meta = false,
   });
+
+  /// 快捷工厂：键盘事件
+  factory ControlEvent.key({
+    required ControlEventType type,
+    required String keyCode,
+    bool shift = false,
+    bool ctrl = false,
+    bool alt = false,
+    bool meta = false,
+  }) {
+    assert(type == ControlEventType.keyDown || type == ControlEventType.keyUp);
+    return ControlEvent(
+      type: type,
+      keyCode: keyCode,
+      shift: shift,
+      ctrl: ctrl,
+      alt: alt,
+      meta: meta,
+    );
+  }
 
   /// 编码为紧凑 JSON，通过 DataChannel 发送给被控端。
   Map<String, dynamic> toJson() {
     final m = <String, dynamic>{};
     m['t'] = _typeToCode(type);
-    if (x != null) m['x'] = x;
-    if (y != null) m['y'] = y;
-    if (delta != null) m['dy'] = delta;
-    if (text != null) m['text'] = text;
-    if (button != null) m['b'] = button;
+
+    switch (type) {
+      case ControlEventType.scroll:
+        // 滚轮事件：必须同时包含 dx 和 dy，被控端 null guard 要求两者存在
+        m['dx'] = 0;
+        m['dy'] = delta ?? 0;
+        if (x != null) m['x'] = x;
+        if (y != null) m['y'] = y;
+        break;
+      case ControlEventType.keyDown:
+      case ControlEventType.keyUp:
+        if (keyCode != null) m['k'] = keyCode;
+        if (shift) m['s'] = true;
+        if (ctrl) m['c'] = true;
+        if (alt) m['a'] = true;
+        if (meta) m['m'] = true;
+        break;
+      default:
+        if (x != null) m['x'] = x;
+        if (y != null) m['y'] = y;
+        if (delta != null) m['dy'] = delta;
+        if (text != null) m['text'] = text;
+        if (button != null) m['b'] = button;
+        break;
+    }
     return m;
   }
 

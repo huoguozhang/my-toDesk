@@ -40,6 +40,9 @@ class RemoteSessionViewModel extends ChangeNotifier {
   String? _error;
   String? get error => _error;
 
+  /// 被控端主动断开时回调（UI 层用于弹 toast + 返回主页）
+  void Function()? onRemoteDisconnected;
+
   bool get isConnected => _rtcState == RtcConnectionState.connected;
 
   /// 发起 WebRTC 连接。页面进入时调用一次。
@@ -85,8 +88,10 @@ class RemoteSessionViewModel extends ChangeNotifier {
         }
         break;
       case 'bye':
+        AppLog.d('RemoteSessionVM', 'received bye from remote, disconnecting');
         _rtcState = RtcConnectionState.disconnected;
         notifyListeners();
+        onRemoteDisconnected?.call();
         break;
     }
   }

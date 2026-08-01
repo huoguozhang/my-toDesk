@@ -27,15 +27,37 @@ class RemoteSessionPage extends StatelessWidget {
   }
 }
 
-class _RemoteSessionScaffold extends StatelessWidget {
+class _RemoteSessionScaffold extends StatefulWidget {
   const _RemoteSessionScaffold({required this.device});
 
   final Device device;
 
   @override
+  State<_RemoteSessionScaffold> createState() => _RemoteSessionScaffoldState();
+}
+
+class _RemoteSessionScaffoldState extends State<_RemoteSessionScaffold> {
+  bool _wiredCallback = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_wiredCallback) {
+      _wiredCallback = true;
+      final vm = context.read<RemoteSessionViewModel>();
+      vm.onRemoteDisconnected = () {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('对方已断开连接')),
+        );
+        Navigator.of(context).pop();
+      };
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final vm = context.watch<RemoteSessionViewModel>();
-    // 远端画面视图由平台层构建，视图层只负责摆放
     final remoteView = context.read<PlatformServices>().rtc.buildRemoteVideoView();
 
     return Scaffold(
@@ -43,7 +65,7 @@ class _RemoteSessionScaffold extends StatelessWidget {
       appBar: AppBar(
         backgroundColor: Colors.black,
         foregroundColor: Colors.white,
-        title: Text(device.name),
+        title: Text(widget.device.name),
         actions: [
           IconButton(
             tooltip: '断开',
@@ -61,7 +83,6 @@ class _RemoteSessionScaffold extends StatelessWidget {
     RemoteSessionViewModel vm,
     Widget remoteView,
   ) {
-    // 用策略表替代多重 if/else 分支
     final builders = <RtcConnectionState, WidgetBuilder>{
       RtcConnectionState.connecting: (_) => const _CenterHint(
             icon: Icons.sync,

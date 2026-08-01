@@ -2,20 +2,23 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../../../core/utils/app_log.dart';
 import '../../../../platform/models/platform_models.dart';
+import 'pc_keyboard_panel.dart';
 
 /// 触控模式枚举
 enum TouchMode {
-  /// 触控模式：单指点击=左键，长按=右键，双指=滚轮
+  /// 触控模式：单指点击=左键，长按=右键，单指拖拽=滚轮
   touch,
 
-  /// 指针模式：单指滑动=移动光标，单指点击=左键
+  /// 指针模式：单指拖拽=移动光标，单指点击=左键
   pointer,
 }
 
 /// 远程控制交互面：把触控手势转换为归一化控制事件并下发。
 ///
 /// 归一化坐标（0~1）与被控端分辨率无关，具体映射由被控端完成。
+/// 支持双指缩放+平移画面，单指点击/拖拽发送远程控制指令。
 class RemoteControlSurface extends StatefulWidget {
   const RemoteControlSurface({
     super.key,
@@ -23,10 +26,7 @@ class RemoteControlSurface extends StatefulWidget {
     required this.onControl,
   });
 
-  /// 平台层构建的远端画面视图
   final Widget remoteView;
-
-  /// 控制事件回调
   final Future<void> Function(ControlEvent event) onControl;
 
   @override
@@ -34,30 +34,64 @@ class RemoteControlSurface extends StatefulWidget {
 }
 
 class _RemoteControlSurfaceState extends State<RemoteControlSurface> {
+  static const _tag = 'ControlSurface';
+
   TouchMode _mode = TouchMode.touch;
+  bool _showPcKeyboard = false;
+
+  // 本地画面变换（双指操控）
   double _scale = 1.0;
-
-  // 长按检测
-  Timer? _longPressTimer;
-  bool _isLongPress = false;
-  bool _isDragging = false;
-
-  // 双指起始距离
+  Offset _offset = Offset.zero;
   double _initialScale = 1.0;
+  Offset _initialOffset = Offset.zero;
+  Offset _initialFocalPoint = Offset.zero;
+
+  // 手势状态
+  bool _isSingleFingerDrag = false;
+
+  // Listener tap 检测
+  Offset? _pointerDownPos;
+  DateTime? _pointerDownTime;
+  Timer? _longPressTimer;
+  bool _longPressFired = false;
+  bool _isLongPressDragging = false; // 长按后拖动=滚轮
+
+  // 工具栏自动隐藏
+  bool _toolbarVisible = true;
+  Timer? _toolbarHideTimer;
+
+  // 原生输入法
+  final FocusNode _nativeInputFocus = FocusNode();
+  final TextEditingController _nativeInputCtrl = TextEditingController();
+  String _lastInputText = '';
 
   Size _surfaceSize = Size.zero;
 
+  @override
+  void initState() {
+    super.initState();
+    _resetToolbarTimer();
+  }
+
+  /// 将屏幕坐标逆变换为远端归一化坐标（0~1）
   ControlEvent _normalize(
     ControlEventType type,
-    Offset local, {
+    Offset screenPos, {
     double? delta,
     int? button,
   }) {
+    final cx = _surfaceSize.width / 2;
+    final cy = _surfaceSize.height / 2;
+
+    // 逆变换：screen → content coordinate
+    final contentX = (screenPos.dx - cx - _offset.dx) / _scale + cx;
+    final contentY = (screenPos.dy - cy - _offset.dy) / _scale + cy;
+
     final nx = _surfaceSize.width > 0
-        ? (local.dx / _surfaceSize.width).clamp(0.0, 1.0)
+        ? (contentX / _surfaceSize.width).clamp(0.0, 1.0)
         : 0.0;
     final ny = _surfaceSize.height > 0
-        ? (local.dy / _surfaceSize.height).clamp(0.0, 1.0)
+        ? (contentY / _surfaceSize.height).clamp(0.0, 1.0)
         : 0.0;
     return ControlEvent(
       type: type,
@@ -68,105 +102,201 @@ class _RemoteControlSurfaceState extends State<RemoteControlSurface> {
     );
   }
 
-  void _emit(ControlEvent event) => widget.onControl(event);
-
-  // --- 触控模式 ---
-
-  void _onTouchTapUp(TapUpDetails d) {
-    _longPressTimer?.cancel();
-    if (_isLongPress) {
-      // 长按后抬起 → 释放拖拽
-      _isLongPress = false;
-      _isDragging = false;
-      _emit(_normalize(ControlEventType.mouseUp, d.localPosition, button: 0));
-    } else {
-      // 轻点 → 左键单击
-      _emit(_normalize(ControlEventType.tap, d.localPosition));
-    }
+  void _emit(ControlEvent event) {
+    AppLog.d(_tag, 'emit: ${event.type.name} x=${event.x?.toStringAsFixed(3)} y=${event.y?.toStringAsFixed(3)}');
+    widget.onControl(event);
   }
 
-  void _onTouchTapDown(TapDownDetails d) {
-    _isLongPress = false;
-    _isDragging = false;
-    _longPressTimer?.cancel();
-    _longPressTimer = Timer(const Duration(milliseconds: 500), () {
-      _isLongPress = true;
-      // 长按 → 右键按下
-      _emit(
-        _normalize(
-          ControlEventType.mouseDown,
-          d.globalPosition,
-          button: 1,
-        ),
-      );
+  // --- 工具栏自动隐藏 ---
+
+  void _showToolbar() {
+    if (!_toolbarVisible) {
+      setState(() => _toolbarVisible = true);
+    }
+    _resetToolbarTimer();
+  }
+
+  void _resetToolbarTimer() {
+    _toolbarHideTimer?.cancel();
+    _toolbarHideTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) setState(() => _toolbarVisible = false);
     });
   }
 
-  void _onTouchPanStart(DragStartDetails d) {
-    if (_isLongPress) {
-      _isDragging = true;
-      // 长按后拖动 → 左键按下
-      _emit(
-        _normalize(
-          ControlEventType.mouseDown,
-          d.globalPosition,
-          button: 0,
-        ),
-      );
+  // --- Listener: 原始指针事件检测 tap / longPress / longPressDrag ---
+
+  void _onPointerDown(PointerDownEvent e) {
+    _pointerDownPos = e.localPosition;
+    _pointerDownTime = DateTime.now();
+    _longPressFired = false;
+    _isLongPressDragging = false;
+
+    _longPressTimer?.cancel();
+    _longPressTimer = Timer(const Duration(milliseconds: 500), () {
+      if (_pointerDownPos != null) {
+        _longPressFired = true;
+        // 标记进入长按拖动状态（后续 move 事件发滚轮）
+        _isLongPressDragging = true;
+      }
+    });
+  }
+
+  void _onPointerUp(PointerUpEvent e) {
+    _longPressTimer?.cancel();
+
+    if (_isLongPressDragging) {
+      // 长按拖动结束，如果没有实际移动则发右键
+      final downPos = _pointerDownPos;
+      if (downPos != null && (e.localPosition - downPos).distance < 10) {
+        _emit(_normalize(ControlEventType.tap, downPos, button: 1));
+      }
+      _isLongPressDragging = false;
+      _longPressFired = false;
+      _pointerDownPos = null;
+      return;
+    }
+
+    if (_longPressFired) {
+      _longPressFired = false;
+      _pointerDownPos = null;
+      return;
+    }
+
+    final downPos = _pointerDownPos;
+    final downTime = _pointerDownTime;
+    _pointerDownPos = null;
+
+    if (downPos == null || downTime == null) return;
+
+    final dist = (e.localPosition - downPos).distance;
+    final elapsed = DateTime.now().difference(downTime).inMilliseconds;
+
+    // 快速短距离 → tap（左键点击）
+    if (dist < 10 && elapsed < 300) {
+      _emit(_normalize(ControlEventType.tap, e.localPosition));
+      _showToolbar();
     }
   }
 
-  void _onTouchPanUpdate(DragUpdateDetails d) {
-    if (_isDragging) {
-      _emit(_normalize(ControlEventType.mouseMove, d.globalPosition));
+  void _onPointerMove(PointerMoveEvent e) {
+    final downPos = _pointerDownPos;
+    if (downPos == null) return;
+
+    final dist = (e.localPosition - downPos).distance;
+
+    if (_isLongPressDragging) {
+      // 长按后拖动 → 滚轮事件
+      if (e.delta.dy.abs() > 0.5) {
+        _emit(ControlEvent(
+          type: ControlEventType.scroll,
+          delta: e.delta.dy,
+        ),);
+      }
+      return;
+    }
+
+    // 如果移动超过阈值，取消长按检测
+    if (dist > 10) {
+      _longPressTimer?.cancel();
+      _pointerDownPos = null;
     }
   }
 
-  void _onTouchPanEnd(DragEndDetails d) {
-    if (_isDragging) {
-      _isDragging = false;
-      _emit(const ControlEvent(type: ControlEventType.mouseUp, button: 0));
-    }
-  }
-
-  // --- 双指缩放/滚轮 ---
+  // --- GestureDetector: 缩放平移 + 单指拖拽 ---
 
   void _onScaleStart(ScaleStartDetails d) {
+    _isSingleFingerDrag = false;
+
     if (d.pointerCount >= 2) {
       _initialScale = _scale;
+      _initialOffset = _offset;
+      _initialFocalPoint = d.focalPoint;
+    } else {
+      _isSingleFingerDrag = true;
     }
   }
 
   void _onScaleUpdate(ScaleUpdateDetails d) {
-    if (d.pointerCount >= 2) {
-      // 双指滑动 → 滚轮
-      _emit(
-        ControlEvent(
-          type: ControlEventType.scroll,
-          delta: d.focalPointDelta.dy,
-        ),
-      );
+    if (_isLongPressDragging) return; // 长按拖动由 Listener 处理
 
-      // 双指缩放 → 本地变换
+    if (d.pointerCount >= 2) {
+      // 双指：本地缩放 + 平移
+      final newScale = (_initialScale * d.scale).clamp(1.0, 4.0);
+      final focalDelta = d.focalPoint - _initialFocalPoint;
+      final newOffset = _initialOffset + focalDelta;
+
       setState(() {
-        _scale = (_initialScale * d.scale).clamp(0.5, 3.0);
+        _scale = newScale;
+        _offset = _clampOffset(newOffset, newScale);
       });
+    } else if (_isSingleFingerDrag) {
+      if (_mode == TouchMode.pointer) {
+        // 指针模式：单指拖拽 → 远程鼠标移动
+        _emit(_normalize(ControlEventType.mouseMove, d.localFocalPoint));
+      } else if (_scale > 1.05) {
+        // 触控模式 + 已放大：单指拖拽 → 平移画面
+        final newOffset = _offset + d.focalPointDelta;
+        setState(() {
+          _offset = _clampOffset(newOffset, _scale);
+        });
+      } else {
+        // 触控模式 + 未放大：单指拖拽 → 滚轮
+        if (d.focalPointDelta.dy.abs() > 0.5) {
+          _emit(ControlEvent(
+            type: ControlEventType.scroll,
+            delta: d.focalPointDelta.dy,
+          ),);
+        }
+      }
     }
   }
 
-  // --- 指针模式 ---
-
-  void _onPointerTapUp(TapUpDetails d) {
-    _emit(_normalize(ControlEventType.tap, d.localPosition));
+  void _onScaleEnd(ScaleEndDetails d) {
+    _isSingleFingerDrag = false;
   }
 
-  void _onPointerPanUpdate(DragUpdateDetails d) {
-    _emit(_normalize(ControlEventType.mouseMove, d.globalPosition));
+  /// 限制偏移范围
+  Offset _clampOffset(Offset offset, double scale) {
+    if (scale <= 1.0) return Offset.zero;
+    final maxDx = _surfaceSize.width * (scale - 1) / 2;
+    final maxDy = _surfaceSize.height * (scale - 1) / 2;
+    return Offset(
+      offset.dx.clamp(-maxDx, maxDx),
+      offset.dy.clamp(-maxDy, maxDy),
+    );
+  }
+
+  void _resetZoom() {
+    setState(() {
+      _scale = 1.0;
+      _offset = Offset.zero;
+    });
+  }
+
+  // --- 原生输入法文本回调 ---
+
+  void _onNativeTextChanged(String value) {
+    if (value.length > _lastInputText.length) {
+      // 新增文字
+      final delta = value.substring(_lastInputText.length);
+      _emit(ControlEvent(type: ControlEventType.text, text: delta));
+    } else if (value.length < _lastInputText.length) {
+      // 退格
+      final count = _lastInputText.length - value.length;
+      for (var i = 0; i < count; i++) {
+        _emit(ControlEvent.key(type: ControlEventType.keyDown, keyCode: 'Backspace'));
+        _emit(ControlEvent.key(type: ControlEventType.keyUp, keyCode: 'Backspace'));
+      }
+    }
+    _lastInputText = value;
   }
 
   @override
   void dispose() {
     _longPressTimer?.cancel();
+    _toolbarHideTimer?.cancel();
+    _nativeInputFocus.dispose();
+    _nativeInputCtrl.dispose();
     super.dispose();
   }
 
@@ -175,46 +305,92 @@ class _RemoteControlSurfaceState extends State<RemoteControlSurface> {
     return LayoutBuilder(
       builder: (context, constraints) {
         _surfaceSize = constraints.biggest;
+        final cx = _surfaceSize.width / 2;
+        final cy = _surfaceSize.height / 2;
 
         return Stack(
           children: [
-            // 远端画面（带缩放变换）
+            // 远端画面（缩放+平移），修复 alignment 问题
             Positioned.fill(
-              child: GestureDetector(
-                onScaleStart: _onScaleStart,
-                onScaleUpdate: _onScaleUpdate,
-                child: Transform.scale(
-                  scale: _scale,
+              child: ClipRect(
+                child: Transform(
+                  transform: Matrix4.identity()
+                    ..translateByDouble(cx + _offset.dx, cy + _offset.dy, 0.0, 1.0)
+                    ..scaleByDouble(_scale, _scale, 1.0, 1.0)
+                    ..translateByDouble(-cx, -cy, 0.0, 1.0),
                   child: widget.remoteView,
                 ),
               ),
             ),
 
-            // 手势捕获层（透明覆盖）
+            // 手势层：Listener 检测 tap + GestureDetector 检测 scale
             Positioned.fill(
-              child: _mode == TouchMode.touch
-                  ? GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTapDown: _onTouchTapDown,
-                      onTapUp: _onTouchTapUp,
-                      onPanStart: _onTouchPanStart,
-                      onPanUpdate: _onTouchPanUpdate,
-                      onPanEnd: _onTouchPanEnd,
-                    )
-                  : GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTapUp: _onPointerTapUp,
-                      onPanUpdate: _onPointerPanUpdate,
-                    ),
+              child: Listener(
+                behavior: HitTestBehavior.translucent,
+                onPointerDown: _onPointerDown,
+                onPointerUp: _onPointerUp,
+                onPointerMove: _onPointerMove,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onScaleStart: _onScaleStart,
+                  onScaleUpdate: _onScaleUpdate,
+                  onScaleEnd: _onScaleEnd,
+                ),
+              ),
             ),
 
-            // 底部控制工具条
-            Align(
-              alignment: Alignment.bottomCenter,
-              child: _ControlToolbar(
-                mode: _mode,
-                onModeChanged: (m) => setState(() => _mode = m),
-                onControl: _emit,
+            // 底部工具栏（自动隐藏，点击屏幕时显示 3s）
+            if (_toolbarVisible)
+              Align(
+                alignment: Alignment.bottomCenter,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    // 电脑键盘面板
+                    if (_showPcKeyboard)
+                      PcKeyboardPanel(onControl: _emit),
+
+                    // 工具栏
+                    _ControlToolbar(
+                      mode: _mode,
+                      scale: _scale,
+                      showPcKeyboard: _showPcKeyboard,
+                      onModeChanged: (m) {
+                        setState(() => _mode = m);
+                        _resetToolbarTimer();
+                      },
+                      onResetZoom: () {
+                        _resetZoom();
+                        _resetToolbarTimer();
+                      },
+                      onNativeKeyboard: () {
+                        _nativeInputFocus.requestFocus();
+                        _resetToolbarTimer();
+                      },
+                      onPcKeyboard: () {
+                        setState(() => _showPcKeyboard = !_showPcKeyboard);
+                        _resetToolbarTimer();
+                      },
+                    ),
+                  ],
+                ),
+              ),
+
+            // 隐藏 TextField 捕获原生输入法
+            Positioned(
+              left: -1000,
+              top: -1000,
+              child: SizedBox(
+                width: 1,
+                height: 1,
+                child: TextField(
+                  focusNode: _nativeInputFocus,
+                  controller: _nativeInputCtrl,
+                  onChanged: _onNativeTextChanged,
+                  style: const TextStyle(color: Colors.transparent, fontSize: 1),
+                  cursorColor: Colors.transparent,
+                  decoration: const InputDecoration.collapsed(hintText: ''),
+                ),
               ),
             ),
           ],
@@ -228,23 +404,21 @@ class _RemoteControlSurfaceState extends State<RemoteControlSurface> {
 class _ControlToolbar extends StatelessWidget {
   const _ControlToolbar({
     required this.mode,
+    required this.scale,
+    required this.showPcKeyboard,
     required this.onModeChanged,
-    required this.onControl,
+    required this.onResetZoom,
+    required this.onNativeKeyboard,
+    required this.onPcKeyboard,
   });
 
   final TouchMode mode;
+  final double scale;
+  final bool showPcKeyboard;
+  final VoidCallback onResetZoom;
   final ValueChanged<TouchMode> onModeChanged;
-  final void Function(ControlEvent event) onControl;
-
-  Future<void> _inputText(BuildContext context) async {
-    final text = await showDialog<String>(
-      context: context,
-      builder: (_) => const _TextInputDialog(),
-    );
-    if (text != null && text.isNotEmpty) {
-      onControl(ControlEvent(type: ControlEventType.text, text: text));
-    }
-  }
+  final VoidCallback onNativeKeyboard;
+  final VoidCallback onPcKeyboard;
 
   @override
   Widget build(BuildContext context) {
@@ -270,61 +444,31 @@ class _ControlToolbar extends StatelessWidget {
                 mode == TouchMode.touch ? TouchMode.pointer : TouchMode.touch,
               ),
             ),
+            // 手机键盘（原生输入法）
             IconButton(
-              tooltip: '文本输入',
+              tooltip: '手机键盘',
               icon: const Icon(Icons.keyboard, color: Colors.white),
-              onPressed: () => _inputText(context),
+              onPressed: onNativeKeyboard,
             ),
+            // 电脑键盘（软键盘面板）
             IconButton(
-              tooltip: '右键',
-              icon: const Icon(Icons.mouse, color: Colors.white),
-              onPressed: () => onControl(
-                const ControlEvent(type: ControlEventType.mouseDown, button: 1),
+              tooltip: '电脑键盘',
+              icon: Icon(
+                Icons.keyboard_command_key,
+                color: showPcKeyboard ? const Color(0xFF4B8AF5) : Colors.white,
               ),
+              onPressed: onPcKeyboard,
             ),
+            // 缩放复位（仅放大时显示）
+            if (scale > 1.05)
+              IconButton(
+                tooltip: '复位',
+                icon: const Icon(Icons.fit_screen, color: Colors.white),
+                onPressed: onResetZoom,
+              ),
           ],
         ),
       ),
-    );
-  }
-}
-
-/// 文本输入弹窗。
-class _TextInputDialog extends StatefulWidget {
-  const _TextInputDialog();
-
-  @override
-  State<_TextInputDialog> createState() => _TextInputDialogState();
-}
-
-class _TextInputDialogState extends State<_TextInputDialog> {
-  final TextEditingController _ctrl = TextEditingController();
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('文本输入'),
-      content: TextField(
-        controller: _ctrl,
-        autofocus: true,
-        decoration: const InputDecoration(hintText: '输入要发送的文本'),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.of(context).pop(_ctrl.text),
-          child: const Text('发送'),
-        ),
-      ],
     );
   }
 }

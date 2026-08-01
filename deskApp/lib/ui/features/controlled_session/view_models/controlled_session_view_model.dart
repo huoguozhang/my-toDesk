@@ -61,6 +61,14 @@ class ControlledSessionViewModel extends ChangeNotifier {
 
   /// 停止被控，断开所有连接
   Future<void> stop() async {
+    // 通知主控端：被控端主动断开
+    if (_controllerDeviceId != null) {
+      await _platform.signaling.send({
+        'type': 'bye',
+        'to': _controllerDeviceId,
+      });
+      AppLog.d(_tag, 'sent bye to $_controllerDeviceId');
+    }
     _msgSub?.cancel();
     await _platform.screenCapture.stopCapture();
     await _pc?.close();
